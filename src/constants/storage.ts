@@ -16,4 +16,6 @@ export const STORAGE = {
   THEME:             'theme',
   TIPS_GOAL:         'tips_goal',
   WEIGH_IN_DAY:      'weigh_in_day',
+  UPDATE_READY:      'pullpush_updateReady',
+  UPDATE_TRIED:      'pullpush_updateTried',
 } as const

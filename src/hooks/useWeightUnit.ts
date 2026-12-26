@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react'
+import { useSyncExternalStore } from 'react'
 import { KG_TO_LBS } from '../constants/units'
 import { STORAGE } from '../constants/storage'
 
@@ -10,13 +10,24 @@ function getStored(): WeightUnit {
   return 'both'
 }
 
+// Shared across all components so a change in Settings updates every screen at once
+let current: WeightUnit = getStored()
+const listeners = new Set<() => void>()
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+
+function setWeightUnit(u: WeightUnit): void {
+  current = u
+  localStorage.setItem(STORAGE.WEIGHT_UNIT, u)
+  listeners.forEach(l => l())
+}
+
 export function useWeightUnit(): [WeightUnit, (unit: WeightUnit) => void] {
-  const [unit, setUnit] = useState<WeightUnit>(getStored)
-  const set = useCallback((u: WeightUnit) => {
-    setUnit(u)
-    localStorage.setItem(STORAGE.WEIGHT_UNIT, u)
-  }, [])
-  return [unit, set]
+  const unit = useSyncExternalStore(subscribe, () => current)
+  return [unit, setWeightUnit]
 }
 
 export function toLbs(kg: number): number {

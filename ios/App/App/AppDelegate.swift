@@ -9,10 +9,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        // Clean up any stale Live Activities
+        // Clean up stale Live Activities. A paused one is kept: the app restores the paused
+        // set from localStorage and updates that activity in place (or, if restore cannot
+        // run, e.g. offline, the lock screen keeps showing the frozen timer instead of nothing).
         if #available(iOS 16.2, *) {
             Task {
-                for activity in Activity<RestTimerAttributes>.activities {
+                for activity in Activity<RestTimerAttributes>.activities where !activity.content.state.isPaused {
                     await activity.end(nil, dismissalPolicy: .immediate)
                 }
             }
@@ -26,9 +28,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func applicationDidEnterBackground(_ application: UIApplication) {
-        // Request background time to auto-end Live Activities when their timer expires
+        // Request background time to auto-end Live Activities when their timer expires.
+        // Paused activities are never ended here — their endTime is stale while frozen.
         if #available(iOS 16.2, *) {
-            let activities = Activity<RestTimerAttributes>.activities
+            let activities = Activity<RestTimerAttributes>.activities.filter { !$0.content.state.isPaused }
             guard !activities.isEmpty else { return }
 
             // Find the latest end time among active activities
@@ -44,12 +47,17 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 }
             }
 
-            // Poll every 2s to check if activities have expired
+            // Poll every 2s to check if activities have expired. 5 s grace: with autoplay the
+            // next set's start() updates the same activity ~300 ms after endTime, and a fresh
+            // Activity.request is refused while backgrounded — so never end it too eagerly.
             func pollExpired() {
                 Task {
                     var hasActive = false
                     for activity in Activity<RestTimerAttributes>.activities {
-                        if activity.content.state.endTime < Date() {
+                        let state = activity.content.state
+                        if state.isPaused {
+                            continue
+                        } else if state.endTime.addingTimeInterval(5) < Date() {
                             await activity.end(nil, dismissalPolicy: .immediate)
                         } else {
                             hasActive = true
@@ -77,11 +85,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
-        // Clean up expired Live Activities when app becomes active (e.g., user unlocks phone)
+        // Clean up expired Live Activities when app becomes active (e.g., user unlocks phone).
+        // A paused activity keeps its old endTime and must survive, and the 5 s grace keeps us
+        // from ending an activity the plugin is about to update in place for an autoplay set.
         if #available(iOS 16.2, *) {
             Task {
                 for activity in Activity<RestTimerAttributes>.activities {
-                    if activity.content.state.endTime < Date() {
+                    let state = activity.content.state
+                    if !state.isPaused && state.endTime.addingTimeInterval(5) < Date() {
                         await activity.end(nil, dismissalPolicy: .immediate)
                     }
                 }

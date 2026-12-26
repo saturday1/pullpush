@@ -21,12 +21,13 @@ import { DB } from '../../../constants/database'
 import { STORAGE } from '../../../constants/storage'
 
 interface RestTimerPlugin {
-  start(options: { seconds: number; label?: string; endTime?: number }): Promise<void>
+  start(options: { seconds: number; label?: string; endTime?: number; paused?: boolean; pausedSecondsRemaining?: number }): Promise<void>
   stop(): Promise<void>
-  pause(): Promise<void>
+  pause(options: { secondsRemaining: number }): Promise<void>
   resume(options: { seconds: number; endTime?: number }): Promise<void>
   setKeepAwake(options: { keep: boolean }): Promise<void>
   setWorkoutActive(options: { active: boolean }): Promise<void>
+  addListener(eventName: 'routeChanged', listenerFunc: () => void): Promise<{ remove: () => Promise<void> }>
 }
 
 const RestTimer: RestTimerPlugin | null = Capacitor.isNativePlatform() ? registerPlugin<RestTimerPlugin>('RestTimer') : null
@@ -901,6 +902,9 @@ export default function Traning(): React.JSX.Element {
   })
   const [workoutId,        setWorkoutId]        = useState<string | null>(null)
   const [workoutSessionId, setWorkoutSessionId] = useState<string | null>(null)
+  // true if the open-workout query on startup failed — blocks creating a new workout
+  // until we know for sure there's no in-progress session we'd accidentally overwrite
+  const [restoreQueryFailed, setRestoreQueryFailed] = useState<boolean>(false)
   const [showEndDialog,    setShowEndDialog]    = useState<boolean>(false)
   const [showCompleteModal, setShowCompleteModal] = useState<string | null>(null)
   const [showInactiveDialog, setShowInactiveDialog] = useState<boolean>(false)
@@ -909,6 +913,13 @@ export default function Traning(): React.JSX.Element {
 
   // Exercise timer
   type TimerPhase = 'countdown' | 'work' | 'rest' | 'side_pause' | null
+  // Shape of STORAGE.ACTIVE_FLOW — written by runTimerStep/pauseExerciseTimer, read on cold restart
+  type PersistedFlow = {
+    wId: string; exId: string; currentSet: number; setsTotal: number
+    kg: number | null; reps: number; phase: string; phaseEndAbs: number
+    step: number; plan: { phase: TimerPhase; duration: number }[]
+    discarded?: boolean; paused?: boolean; pausedRemainMs?: number
+  }
   const [timerExId,        setTimerExId]        = useState<string | null>(null)
   const [timerPhase,       setTimerPhase]       = useState<TimerPhase>(null)
   const [timerSet,         setTimerSet]         = useState<number>(0)
@@ -926,7 +937,24 @@ export default function Traning(): React.JSX.Element {
   const autoplayRef = useRef(autoplay)
   const logsRef = useRef(logs)
   const completedSetsRef = useRef(completedSets)
-  const pausedRemainRef = useRef<number>(0)
+  const pausedRemainMsRef = useRef<number>(0)  // exact ms left in the current phase when paused
+  const resumingRef = useRef<boolean>(false)   // resumeExerciseTimer is awaiting the audio session
+  const lastSoundResyncRef = useRef<number>(0) // debounces the native re-schedule on wake-up
+  const pausedRef = useRef<boolean>(false)     // for listeners that outlive a render
+  // Kept in step with the state synchronously: a route change between setPaused and the
+  // effect that mirrored it would otherwise re-schedule sounds for a paused plan.
+  const setPausedSync = (v: boolean): void => { pausedRef.current = v; setPaused(v) }
+  // The autoplay chain (runTimerStep → setTimeout → startExerciseTimer) is bound to the render
+  // where play was tapped. In that render workoutId can still be null, so without a ref every
+  // autoplayed set would insert a fresh workouts row and progress would be split across them.
+  const workoutIdRef = useRef<string | null>(null)
+  const workoutSessionIdRef = useRef<string | null>(null)
+  const setWorkout = (id: string | null, sessionId: string | null): void => {
+    workoutIdRef.current = id
+    workoutSessionIdRef.current = sessionId
+    setWorkoutId(id)
+    setWorkoutSessionId(sessionId)
+  }
   const pausedPlanRef = useRef<{ plan: { phase: TimerPhase; duration: number }[]; step: number; exId: string; currentSet: number; setsTotal: number; kg: number | null; reps: number; wId: string | null } | null>(null)
   const timerEndRef = useRef<number>(0)
   const timerPlanRef = useRef<{ phase: TimerPhase; duration: number }[]>([])
@@ -935,7 +963,7 @@ export default function Traning(): React.JSX.Element {
   const [programDropOpen,  setProgramDropOpen]  = useState<boolean>(false)
   const programDropRef = useRef<HTMLDivElement | null>(null)
   const [restTimer,        setRestTimer]        = useState<number | null>(null)
-  const runTimerStepRef = useRef<((plan: { phase: TimerPhase; duration: number }[], step: number, skipExpired?: boolean) => void) | null>(null)
+  const runTimerStepRef = useRef<((plan: { phase: TimerPhase; duration: number }[], step: number) => void) | null>(null)
   const timerArgsRef = useRef<{ exId: string; currentSet: number; setsTotal: number; kg: number | null; reps: number; wId: string | null } | null>(null)
   const restIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const restEndTimeRef = useRef<number | null>(null)
@@ -968,28 +996,33 @@ export default function Traning(): React.JSX.Element {
     return () => { if (restIntervalRef.current) clearInterval(restIntervalRef.current) }
   }, [])
 
-  // Re-sync timer when screen wakes / app returns to foreground
+  // Re-sync timer when screen wakes / app returns to foreground.
+  // Every phase end is an absolute timestamp derived from planStartRef, so this only
+  // refreshes the displayed seconds — or, if the phase expired while we were away,
+  // re-enters runTimerStep which fast-forwards through expired phases (running their
+  // side effects) until it reaches the phase that is still live.
   useEffect(() => {
     function resync(): void {
       if (document.hidden) return
       if (paused) return
       if (timerEndRef.current === 0) return
+      // Sounds queued natively can pile up while iOS suspends the app (a phone call, or a
+      // process freeze): re-scheduling from the anchor drops everything already due instead
+      // of letting it fire in one burst, and leaves the future ones on the same timeline.
+      // Debounced: focus, visibilitychange and pageshow all fire for a single wake-up, within
+      // the same tick — 500 ms collapses the cluster without missing a real second wake-up
+      if (timerPlanRef.current.length > 0 && Date.now() - lastSoundResyncRef.current > 500) {
+        lastSoundResyncRef.current = Date.now()
+        scheduleNativeSounds(timerPlanRef.current)
+      }
       const remaining = Math.ceil((timerEndRef.current - Date.now()) / 1000)
       if (remaining > 0) {
         if (countdownOverlay !== null) setCountdownOverlay(remaining)
         else if (timerPhase) setTimerSecs(remaining)
       } else {
-        // Phase expired while backgrounded — kill stale interval and
-        // immediately advance to next phase via runTimerStep
         if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null }
-        if (countdownOverlay !== null) setCountdownOverlay(0)
-        else if (timerPhase) setTimerSecs(0)
-        // Advance: use stored plan refs
         const plan = timerPlanRef.current
-        const step = timerStepRef.current
-        if (plan.length > 0 && runTimerStepRef.current) {
-          runTimerStepRef.current(plan, step, true)
-        }
+        if (plan.length > 0 && runTimerStepRef.current) runTimerStepRef.current(plan, timerStepRef.current)
       }
     }
     document.addEventListener('visibilitychange', resync)
@@ -1017,7 +1050,7 @@ export default function Traning(): React.JSX.Element {
           title: t('Rest over'),
           body: t('Time to lift!'),
           schedule: { at: new Date(endTime) },
-          sound: 'default',
+          // No sound — iOS ducks other audio to play notification sounds (see id 2)
         }],
       })
     } catch { /* web fallback — no notifications */ }
@@ -1067,20 +1100,35 @@ export default function Traning(): React.JSX.Element {
     const workTime = reps * secPerRep
     const COUNTDOWN = countdownSeconds
 
+    // Safety: if the open-workout query failed on startup we don't know whether
+    // there's an in-progress session in the DB. Block new workout creation so we
+    // don't accidentally overwrite it. The user needs to restart the app to retry.
+    if (restoreQueryFailed) {
+      console.warn('startExerciseTimer blocked: restore query failed on startup — please restart the app')
+      return
+    }
+
     // Create workout if first set in this session.
     // If the current workoutId belongs to a *different* session (e.g. user
     // switched tabs after resuming an unfinished workout), discard it so the
     // new sets don't get stored under the wrong session_id.
-    let wId = workoutId
-    if (wId && workoutSessionId && activeTab && workoutSessionId !== activeTab) {
+    let wId = workoutIdRef.current
+    let previousWId: string | null = null
+    const wSessionId = workoutSessionIdRef.current
+    if (wId && wSessionId && activeTab && wSessionId !== activeTab) {
+      previousWId = wId  // save for targeted cleanup below
       wId = null
-      setWorkoutId(null)
-      setWorkoutSessionId(null)
+      setWorkout(null, null)
       setCompletedSets({})
     }
     if (!wId && userId && activeTab && activeProgramId) {
-      // Clean up old unfinished workouts
-      await supabase.from(DB.WORKOUTS).delete().eq('user_id', userId).is('completed_at', null)
+      // Only delete the specific workout we explicitly switched away from.
+      // Never bulk-delete all open workouts: if restore failed (network error on
+      // startup) we'd have workoutId=null in state but real sets in the DB —
+      // wiping everything would cause permanent, unrecoverable data loss.
+      if (previousWId) {
+        await supabase.from(DB.WORKOUTS).delete().eq('id', previousWId)
+      }
 
       // Snapshot session name so renames don't change history
       const currentSession = sessions.find((s: TrainingSession) => s.id === activeTab)
@@ -1096,8 +1144,15 @@ export default function Traning(): React.JSX.Element {
         return  // abort — annars sätts completedSets utan persistence
       }
       wId = data.id
-      setWorkoutId(wId)
-      setWorkoutSessionId(activeTab)
+      setWorkout(wId, activeTab)
+    }
+
+    // Guard: if we still have no workout ID, we cannot persist sets — abort
+    // rather than run the timer and silently lose all data. This can happen if
+    // activeProgramId hasn't loaded yet or the insert above failed.
+    if (!wId) {
+      console.error('startExerciseTimer: no workout ID — aborting to prevent data loss')
+      return
     }
 
     // One set plan: countdown → work [→ side_pause → work] → rest
@@ -1123,180 +1178,152 @@ export default function Traning(): React.JSX.Element {
     // Start Live Activity with total time (countdown + work + rest)
     const totalTime = plan.reduce((sum, p) => sum + p.duration, 0)
     const label = `Set ${currentSet}/${sets} • ${reps} reps\n${ex.name}${setKg ? `\n${formatWeight(setKg, weightUnit)}` : ''}`
-    if (RestTimer) RestTimer.start({ seconds: totalTime, label, endTime: planStartRef.current + totalTime * 1000 }).catch(() => {})
+    if (RestTimer) RestTimer.start({ seconds: Math.round(totalTime), label, endTime: planStartRef.current + totalTime * 1000 }).catch(() => {})
 
-    // Native: pre-schedule ALL sounds for the entire plan upfront so they play
-    // reliably even if the screen is locked during countdown/work/rest
-    if (flowSounds.isNative) {
-      flowSounds.cancelScheduledSounds()
-      const NUMBER_WORDS: Record<number, string> = { 1: 'one', 2: 'two', 3: 'three', 4: 'four', 5: 'five' }
-      const cdLen = getCountdownLength()
-      const style = getCountdownStyle()
-      const items: { name: string, delayMs: number }[] = []
-      let accum = 0
-      for (const p of plan) {
-        if (p.phase === 'countdown') {
-          const start = Math.min(p.duration, cdLen)
-          for (let i = start; i >= 1; i--) {
-            const delay = accum + (p.duration - i) * 1000
-            const name = style === 'beep' ? 'tick' : NUMBER_WORDS[i]
-            if (name) items.push({ name, delayMs: delay })
-          }
-          items.push({ name: 'go', delayMs: accum + p.duration * 1000 })
-        } else if (p.phase === 'rest') {
-          items.push({ name: 'rest', delayMs: accum })
-        }
-        accum += p.duration * 1000
-      }
-      flowSounds.scheduleSoundSequence(items, planStartRef.current)
-    }
+    // Native: pre-schedule ALL sounds for the entire plan from the same absolute
+    // anchor as the timer + Live Activity, so they play in sync even with the screen locked
+    scheduleNativeSounds(plan)
 
     runTimerStep(plan, 0, ex.id, currentSet, sets, setKg, reps, wId)
   }
 
-  function scheduleRemainingNativeSounds(
-    plan: { phase: TimerPhase; duration: number }[],
-    fromStep: number,
-    currentPhaseRemainSecs: number
-  ): void {
+  // Other audio is turned down for the last stretch of a countdown only, so the spoken
+  // "3, 2, 1, GO" is clearly audible, and turned back up as soon as GO has finished.
+  // The lead-in starts the fade before the three seconds so the first number lands in a
+  // fully turned-down mix.
+  const DUCK_SECONDS = 3
+  const DUCK_LEAD_MS = 400
+  // "go" fires exactly at the end of the countdown; un-ducking on the same deadline is a
+  // coin flip on which runs first. The native side holds the duck until go has finished
+  // speaking anyway, so this offset only decides the order, not the length of the window.
+  const UNDUCK_AFTER_GO_MS = 150
+
+  // Native only: (re)schedule every sound of the plan from absolute plan offsets so the
+  // native scheduler, the in-app timer and the Live Activity all share one anchor
+  // (planStartRef). Sounds whose time has already passed are dropped, which makes this
+  // safe to call at set start, on resume after pause and on cold-restart restore.
+  function scheduleNativeSounds(plan: { phase: TimerPhase; duration: number }[]): void {
     if (!flowSounds.isNative) return
-    const NW: Record<number, string> = { 1: 'one', 2: 'two', 3: 'three', 4: 'four', 5: 'five' }
+    flowSounds.cancelScheduledSounds()
+    const NUMBER_WORDS: Record<number, string> = { 1: 'one', 2: 'two', 3: 'three', 4: 'four', 5: 'five' }
     const cdLen = getCountdownLength()
-    const style = getCountdownStyle()
+    const beepOnly = getCountdownStyle() === 'beep'  // no spoken words at all, not just no numbers
     const items: { name: string; delayMs: number }[] = []
-    const resumeStart = Date.now()
-    const { phase } = plan[fromStep]
-
-    if (phase === 'countdown') {
-      for (let i = Math.min(Math.floor(currentPhaseRemainSecs + 0.1), cdLen); i >= 1; i--) {
-        const delay = (currentPhaseRemainSecs - i) * 1000
-        const name = style === 'beep' ? 'tick' : NW[i]
-        if (name) items.push({ name, delayMs: Math.max(0, Math.round(delay)) })
-      }
-      items.push({ name: 'go', delayMs: Math.round(currentPhaseRemainSecs * 1000) })
-    }
-
-    let accum = Math.round(currentPhaseRemainSecs * 1000)
-    for (let i = fromStep + 1; i < plan.length; i++) {
-      const p = plan[i]
+    const duckWindows: { duckAt: number; unduckAt: number }[] = []
+    let accum = 0
+    for (const p of plan) {
       if (p.phase === 'countdown') {
         const start = Math.min(p.duration, cdLen)
-        for (let j = start; j >= 1; j--) {
-          const delay = accum + (p.duration - j) * 1000
-          const name = style === 'beep' ? 'tick' : NW[j]
-          if (name) items.push({ name, delayMs: Math.round(delay) })
+        for (let i = start; i >= 1; i--) {
+          const name = beepOnly ? 'tick' : NUMBER_WORDS[i]
+          if (name) items.push({ name, delayMs: Math.round(accum + (p.duration - i) * 1000) })
         }
-        items.push({ name: 'go', delayMs: Math.round(accum + p.duration * 1000) })
+        items.push({ name: beepOnly ? 'tick' : 'go', delayMs: Math.round(accum + p.duration * 1000) })
+        // Turn other audio down just before the last DUCK_SECONDS, and back up after "go"
+        const duckAt = Math.max(accum, accum + (p.duration - DUCK_SECONDS) * 1000 - DUCK_LEAD_MS)
+        const unduckAt = accum + p.duration * 1000 + UNDUCK_AFTER_GO_MS
+        duckWindows.push({ duckAt, unduckAt })
+        items.push({ name: 'duck', delayMs: Math.round(duckAt) })
+        items.push({ name: 'unduck', delayMs: Math.round(unduckAt) })
       } else if (p.phase === 'rest') {
-        items.push({ name: 'rest', delayMs: Math.round(accum) })
+        items.push({ name: beepOnly ? 'tick' : 'rest', delayMs: Math.round(accum) })
+        // End of rest = end of the set. Always a beep, in voice mode too. Ours mixes with the user's music; the local
+        // notification is silent precisely so iOS doesn't duck it for its own sound.
+        items.push({ name: 'tick', delayMs: Math.round(accum + p.duration * 1000) })
+      } else if (p.phase === 'side_pause') {
+        items.push({ name: 'tick', delayMs: Math.round(accum + p.duration * 1000) })
       }
       accum += p.duration * 1000
     }
+    const elapsedMs = Date.now() - planStartRef.current
+    const pending = items.filter(it => it.delayMs >= elapsedMs)
+    // Re-anchoring in the middle of a duck window (resume after pause, restore after a
+    // restart): the duck itself is in the past, so re-apply it immediately. Its unduck is
+    // still ahead and stays in the list.
+    for (const w of duckWindows) {
+      if (elapsedMs > w.duckAt && elapsedMs < w.unduckAt) pending.push({ name: 'duck', delayMs: Math.round(elapsedMs) })
+    }
+    // Sent even when empty: an empty list tells the native side that no duck window is left,
+    // so a duck we slept through is lifted immediately instead of by its safety timer.
+    flowSounds.scheduleSoundSequence(pending, planStartRef.current)
+  }
 
-    if (items.length > 0) flowSounds.scheduleSoundSequence(items, resumeStart)
+  // Save the completed set when the rest phase starts (idempotent upsert). Runs both when
+  // rest begins live and when it is fast-forwarded after a background/restore catch-up.
+  function persistCompletedSet(exId: string, currentSet: number, kg: number | null, reps: number, wId: string | null): void {
+    setCompletedSets(prev => ({ ...prev, [exId]: currentSet }))
+    if (!wId) return
+    void (async () => {
+      const upsertPayload = { workout_id: wId, exercise_id: exId, set_number: currentSet, kg, reps }
+      let { error } = await supabase.from(DB.WORKOUT_SETS).upsert(upsertPayload, { onConflict: 'workout_id,exercise_id,set_number' })
+      if (error) {
+        // Retry once after 2 seconds — handles transient network hiccups
+        await new Promise(r => setTimeout(r, 2000))
+        const retry = await supabase.from(DB.WORKOUT_SETS).upsert(upsertPayload, { onConflict: 'workout_id,exercise_id,set_number' })
+        error = retry.error
+      }
+      if (error) console.error('workout_sets upsert failed after retry', error)
+    })()
   }
 
   function runTimerStep(plan: { phase: TimerPhase; duration: number }[], step: number, exId: string, currentSet: number, setsTotal: number, kg: number | null, reps: number, wId: string | null): void {
-    // Store context so resync can re-invoke after background
+    // Store context so resync can re-enter the current step after background
     timerArgsRef.current = { exId, currentSet, setsTotal, kg, reps, wId }
-    runTimerStepRef.current = (p, s, skipExpired) => {
+    runTimerStepRef.current = (p, s) => {
       const args = timerArgsRef.current!
-      // If skipExpired, fast-forward through expired phases
-      if (skipExpired) {
-        let nextStep = s
-        while (nextStep < p.length) {
-          const phaseEnd = timerEndRef.current
-          const r = Math.ceil((phaseEnd - Date.now()) / 1000)
-          if (r > 0) break
-          nextStep++
-          if (nextStep < p.length) {
-            timerEndRef.current = Date.now() + p[nextStep].duration * 1000
-          }
-        }
-        runTimerStep(p, nextStep, args.exId, args.currentSet, args.setsTotal, args.kg, args.reps, args.wId)
-      } else {
-        runTimerStep(p, s, args.exId, args.currentSet, args.setsTotal, args.kg, args.reps, args.wId)
-      }
+      runTimerStep(p, s, args.exId, args.currentSet, args.setsTotal, args.kg, args.reps, args.wId)
     }
     if (step >= plan.length) {
       // Set done
       if (timerRef.current) clearInterval(timerRef.current)
       timerRef.current = null
+      timerEndRef.current = 0  // plan finished: stops resync from re-entering the last phase
+      setCountdownOverlay(null)
       setTimerPhase(null)
       setTimerExId(null)
       localStorage.removeItem(STORAGE.ACTIVE_FLOW)
-      try { RestTimer?.stop() } catch {}
 
       // Autoplay: start next set or next exercise
+      let nextAutoplayEx: Exercise | undefined
       if (autoplayRef.current) {
         const exList = exercises[activeTab!] ?? []
         const indPlans = individualSets[exId]
         const totalSets = indPlans ? indPlans.length : (setsTotal)
         if (currentSet < totalSets) {
-          // More sets on same exercise
-          const ex = exList.find(e => e.id === exId)
-          if (ex) setTimeout(() => startExerciseTimer(ex), 300)
+          nextAutoplayEx = exList.find(e => e.id === exId)  // more sets on same exercise
         } else {
-          // Next exercise
           const idx = exList.findIndex(e => e.id === exId)
-          const nextEx = exList[idx + 1]
-          if (nextEx) setTimeout(() => startExerciseTimer(nextEx), 300)
+          nextAutoplayEx = exList[idx + 1]                    // next exercise
         }
+      }
+      if (nextAutoplayEx) {
+        // Keep the Live Activity: the next start() updates it in place (a fresh
+        // Activity.request is refused while the screen is locked). If the next set
+        // never starts, native auto-end removes it a couple of seconds after endTime.
+        const ex = nextAutoplayEx
+        setTimeout(() => startExerciseTimer(ex), 300)
+      } else {
+        try { RestTimer?.stop() } catch {}
       }
       return
     }
 
     const { phase, duration } = plan[step]
 
-    // Calculate absolute end time from plan start (no drift between phases)
+    // Absolute end time from the plan anchor — the same anchor the native sounds and
+    // the Live Activity use, so nothing drifts between phases or after a pause.
     const elapsedBefore = plan.slice(0, step).reduce((s, p) => s + p.duration, 0)
     const phaseEndAbs = planStartRef.current + (elapsedBefore + duration) * 1000
+    timerEndRef.current = phaseEndAbs
+    timerStepRef.current = step
 
-    // Countdown phase: fullscreen overlay
-    if (phase === 'countdown') {
-      // Persist so a crash during countdown keeps the workout row alive on restart
-      try {
-        localStorage.setItem(STORAGE.ACTIVE_FLOW, JSON.stringify({
-          wId: wId ?? '', exId, currentSet, setsTotal, kg, reps, phase, phaseEndAbs, step, plan,
-        }))
-      } catch {}
-      setCountdownOverlay(Math.max(1, Math.ceil((phaseEndAbs - Date.now()) / 1000)))
-      timerStepRef.current = step
-      if (timerRef.current) clearInterval(timerRef.current)
-      const cdEnd = phaseEndAbs
-
-      // Web: play first tick immediately. Native has sounds pre-scheduled at plan start.
-      if (!flowSounds.isNative && duration > 0 && duration <= 5) flowSounds.playCountdownTick(duration)
-
-      let lastTickSec = duration
-      timerRef.current = setInterval(() => {
-        const remaining = Math.ceil((cdEnd - Date.now()) / 1000)
-        if (remaining <= 0) {
-          if (timerRef.current) clearInterval(timerRef.current)
-          timerRef.current = null
-          setCountdownOverlay(null)
-          // On web, play Go if on-time. On native, native scheduler handles Go.
-          if (!flowSounds.isNative) {
-            const msPastEnd = Date.now() - cdEnd
-            if (msPastEnd < 500) flowSounds.playGo()
-          }
-          runTimerStep(plan, step + 1, exId, currentSet, setsTotal, kg, reps, wId)
-        } else {
-          // Web keeps JS-driven ticks for UI + sound. Native: UI only (sounds pre-scheduled).
-          if (!flowSounds.isNative && remaining <= 5 && remaining > 0 && remaining !== lastTickSec) { lastTickSec = remaining; flowSounds.playCountdownTick(remaining) }
-          setCountdownOverlay(remaining)
-        }
-      }, 250)
+    // Phase already over (app was suspended, or we're catching up after a restart):
+    // run its side effects and fall straight through to the next phase.
+    if (phaseEndAbs <= Date.now()) {
+      if (phase === 'rest') persistCompletedSet(exId, currentSet, kg, reps, wId)
+      runTimerStep(plan, step + 1, exId, currentSet, setsTotal, kg, reps, wId)
       return
     }
-
-    const endTime = phaseEndAbs
-    timerEndRef.current = endTime
-    timerStepRef.current = step
-    setTimerPhase(phase)
-    const initialRemaining = Math.max(0, Math.ceil((endTime - Date.now()) / 1000))
-    setTimerSecs(initialRemaining)
-    setTimerTotalSecs(duration)
 
     // Persist flow state so we can recover after iOS kills the WKWebView
     try {
@@ -1305,48 +1332,71 @@ export default function Traning(): React.JSX.Element {
       }))
     } catch {}
 
-    // At rest-phase start: save the completed set to DB immediately (idempotent upsert)
-    // This happens BEFORE the rest notification so a crash during rest still has the set saved
-    if (phase === 'rest') {
-      setCompletedSets(prev => ({ ...prev, [exId]: currentSet }))
-      if (wId) {
-        void (async () => {
-          const { error } = await supabase.from(DB.WORKOUT_SETS).upsert({
-            workout_id: wId, exercise_id: exId, set_number: currentSet, kg, reps,
-          }, { onConflict: 'workout_id,exercise_id,set_number' })
-          if (error) console.error('workout_sets upsert failed', error)
-        })()
-      }
+    // Countdown phase: fullscreen overlay
+    if (phase === 'countdown') {
+      const initial = Math.max(1, Math.ceil((phaseEndAbs - Date.now()) / 1000))
+      setCountdownOverlay(initial)
+      if (timerRef.current) clearInterval(timerRef.current)
+
+      // Web: play the current tick now. Native has sounds pre-scheduled from planStartRef.
+      if (!flowSounds.isNative && initial <= 5 && initial === duration) flowSounds.playCountdownTick(initial)
+
+      let lastTickSec = initial
+      timerRef.current = setInterval(() => {
+        const remaining = Math.ceil((phaseEndAbs - Date.now()) / 1000)
+        if (remaining <= 0) {
+          if (timerRef.current) clearInterval(timerRef.current)
+          timerRef.current = null
+          setCountdownOverlay(null)
+          // On web, play Go if on-time. On native, native scheduler handles Go.
+          if (!flowSounds.isNative && Date.now() - phaseEndAbs < 500) flowSounds.playGo()
+          runTimerStep(plan, step + 1, exId, currentSet, setsTotal, kg, reps, wId)
+        } else {
+          // Web keeps JS-driven ticks for UI + sound. Native: UI only (sounds pre-scheduled).
+          if (!flowSounds.isNative && remaining <= 5 && remaining !== lastTickSec) { lastTickSec = remaining; flowSounds.playCountdownTick(remaining) }
+          setCountdownOverlay(remaining)
+        }
+        // 50 ms, not 250: the spoken "three" fires at an exact offset from the anchor, so a
+        // quarter-second poll let the digit change visibly after the voice. React re-renders
+        // only when the value actually changes, so the extra polls cost a Date.now() each.
+      }, 50)
+      return
     }
 
-    // Schedule notification at end of rest phase
+    setCountdownOverlay(null)
+    setTimerPhase(phase)
+    setTimerSecs(Math.max(0, Math.ceil((phaseEndAbs - Date.now()) / 1000)))
+    setTimerTotalSecs(duration)
+
     if (phase === 'rest') {
+      // Save the completed set BEFORE the rest notification so a crash during rest still has it
+      persistCompletedSet(exId, currentSet, kg, reps, wId)
       const exName = currentExercises.find(e => e.id === exId)?.name ?? ''
       LocalNotifications.schedule({
         notifications: [{
           id: 2,
           title: `Set ${currentSet}/${setsTotal} ${t('Done').toLowerCase()}`,
           body: exName,
-          schedule: { at: new Date(endTime) },
-          sound: 'default',
+          schedule: { at: new Date(phaseEndAbs) },
+          // No sound: iOS ducks other audio to play a notification sound. The rest-over
+          // sound is scheduled natively instead (scheduleNativeSounds), which mixes.
         }],
       }).catch(() => {})
     }
 
     if (timerRef.current) clearInterval(timerRef.current)
-    let lastPhaseSec = -1
     timerRef.current = setInterval(() => {
-      const remaining = Math.ceil((timerEndRef.current - Date.now()) / 1000)
+      const remaining = Math.ceil((phaseEndAbs - Date.now()) / 1000)
       if (remaining <= 0) {
         if (timerRef.current) clearInterval(timerRef.current)
         timerRef.current = null
-        const onTime = Date.now() - timerEndRef.current < 500
+        const onTime = Date.now() - phaseEndAbs < 500
 
         if (phase === 'work') {
           // Web plays rest-start sound here; native has pre-scheduled it
           if (onTime && !flowSounds.isNative) flowSounds.playRestStart()
-        } else if (phase === 'rest') {
-          // Web plays set-complete here; native has pre-scheduled it
+        } else if (phase === 'rest' || phase === 'side_pause') {
+          // Web plays the pause-over beep here; native has pre-scheduled it
           if (onTime && !flowSounds.isNative) flowSounds.playSetComplete()
         }
 
@@ -1357,112 +1407,116 @@ export default function Traning(): React.JSX.Element {
     }, 250)
   }
 
-  function pauseCountdown(): void {
-    if (timerRef.current) clearInterval(timerRef.current)
-    timerRef.current = null
-    flowSounds.cancelScheduledSounds()
-    pausedRemainRef.current = countdownOverlay ?? 0
-    const step = timerStepRef.current
-    const plan = timerPlanRef.current
-    const exLog = timerExId ? logs[timerExId] : undefined
-    pausedPlanRef.current = {
-      plan, step, exId: timerExId!, currentSet: timerSet, setsTotal: timerSetsTotal,
-      kg: exLog?.kg ?? null, reps: exLog?.reps ?? 10, wId: workoutId
-    }
-    setPaused(true)
-    try { RestTimer?.pause() } catch {}
-  }
-
+  // Pause any phase (countdown, reps, side pause, rest). The exact remaining ms of the
+  // current phase is frozen; the Live Activity freezes at the same total remaining.
   function pauseExerciseTimer(): void {
+    if (paused) return
     if (timerRef.current) clearInterval(timerRef.current)
     timerRef.current = null
     flowSounds.cancelScheduledSounds()
-    pausedRemainRef.current = Math.ceil((timerEndRef.current - Date.now()) / 1000)
+    const args = timerArgsRef.current
     const step = timerStepRef.current
     const plan = timerPlanRef.current
-    const exLog = timerExId ? logs[timerExId] : undefined
-    pausedPlanRef.current = {
-      plan, step, exId: timerExId!, currentSet: timerSet, setsTotal: timerSetsTotal,
-      kg: exLog?.kg ?? null, reps: exLog?.reps ?? 10, wId: workoutId
-    }
-    // Freeze ACTIVE_FLOW's phaseEndAbs to the current remaining time so that if the
-    // app is killed while paused, restoration uses the correct remaining seconds.
+    if (!args || !plan[step]) return
+    const remainMs = Math.max(0, timerEndRef.current - Date.now())
+    pausedRemainMsRef.current = remainMs
+    pausedPlanRef.current = { plan, step, ...args }
+    // Show exactly the frozen value — the same ceil the Live Activity displays
+    if (plan[step].phase === 'countdown') setCountdownOverlay(Math.max(1, Math.ceil(remainMs / 1000)))
+    else setTimerSecs(Math.ceil(remainMs / 1000))
+    // Persist the paused state so a kill/restart while paused restores the exact same
+    // remaining time (phaseEndAbs is kept as "now + remaining" for the stale check).
     try {
       const raw = localStorage.getItem(STORAGE.ACTIVE_FLOW)
       if (raw) {
-        const flow = JSON.parse(raw) as Record<string, unknown>
-        flow.phaseEndAbs = Date.now() + pausedRemainRef.current * 1000
+        const flow = JSON.parse(raw) as PersistedFlow
+        flow.paused = true
+        flow.pausedRemainMs = remainMs
+        flow.phaseEndAbs = Date.now() + remainMs
         localStorage.setItem(STORAGE.ACTIVE_FLOW, JSON.stringify(flow))
       }
     } catch {}
-    setPaused(true)
-    try { RestTimer?.pause() } catch {}
+    setPausedSync(true)
+    // The rest notification would otherwise fire mid-pause; runTimerStep re-schedules it on resume
+    LocalNotifications.cancel({ notifications: [{ id: 2 }] }).catch(() => {})
+    const futureSecs = plan.slice(step + 1).reduce((s, p) => s + p.duration, 0)
+    try { RestTimer?.pause({ secondsRemaining: remainMs / 1000 + futureSecs }).catch(() => {}) } catch {}
   }
 
-  function resumeExerciseTimer(): void {
+  async function resumeExerciseTimer(): Promise<void> {
     const ctx = pausedPlanRef.current
-    if (!ctx) return
-    setPaused(false)
-    const remain = pausedRemainRef.current
+    if (!ctx || resumingRef.current) return
     const { plan, step, exId, currentSet, setsTotal, kg, reps, wId } = ctx
-    const { phase } = plan[step]
+    if (!plan[step]) return
+    // Silent keep-alive audio must run before the anchor is set: without it iOS suspends
+    // the app on screen lock and the in-app clock + native sounds fall behind the Live Activity.
+    // (Resolves only once the audio session is ready, so sounds fire without warm-up delay.)
+    // We stay in the paused state during the await so a Pause tap or a screen lock in that
+    // window cannot act on the stale pre-pause anchor.
+    resumingRef.current = true
+    try {
+      if (RestTimer) await RestTimer.setWorkoutActive({ active: true }).catch(() => {})
+    } finally {
+      resumingRef.current = false
+    }
+    if (pausedPlanRef.current !== ctx) return  // stopped/ended while we were waiting
+    setPausedSync(false)
+    // Shift the plan anchor so the current phase ends exactly pausedRemainMs from now.
+    // Every later phase, the native sounds and the Live Activity derive from this anchor.
+    const elapsedBefore = plan.slice(0, step).reduce((s, p) => s + p.duration, 0)
+    planStartRef.current = Date.now() + pausedRemainMsRef.current - (elapsedBefore + plan[step].duration) * 1000
+    timerPlanRef.current = plan
+    timerStepRef.current = step
+    const totalSecs = plan.reduce((sum, p) => sum + p.duration, 0)
+    const endTime = planStartRef.current + totalSecs * 1000
+    if (RestTimer) RestTimer.resume({ seconds: Math.max(1, Math.round((endTime - Date.now()) / 1000)), endTime }).catch(() => {})
+    scheduleNativeSounds(plan)
+    runTimerStep(plan, step, exId, currentSet, setsTotal, kg, reps, wId)
+  }
 
-    // Resume countdown phase
-    if (phase === 'countdown') {
-      setCountdownOverlay(remain)
-      const cdEnd = Date.now() + remain * 1000
-      // Resume Live Activity
-      const totalRemaining = plan.slice(step).reduce((sum, p) => sum + p.duration, 0) - (plan[step].duration - remain)
-      if (RestTimer) RestTimer.resume({ seconds: Math.max(1, Math.round(totalRemaining)), endTime: Date.now() + totalRemaining * 1000 }).catch(() => {})
-      scheduleRemainingNativeSounds(plan, step, remain)
-      timerRef.current = setInterval(() => {
-        const r = Math.ceil((cdEnd - Date.now()) / 1000)
-        if (r <= 0) {
-          if (timerRef.current) clearInterval(timerRef.current)
-          timerRef.current = null
-          setCountdownOverlay(null)
-          runTimerStep(plan, step + 1, exId, currentSet, setsTotal, kg, reps, wId)
-        } else {
-          setCountdownOverlay(r)
-        }
-      }, 250)
+  // Rebuild timer state from a persisted ACTIVE_FLOW after a cold restart — running or
+  // paused — and recreate the Live Activity (ended at app launch) from the same anchor.
+  async function restoreFlow(flow: PersistedFlow, exName: string): Promise<void> {
+    const stepDuration = flow.plan[flow.step]?.duration ?? 0
+    const elapsedBefore = flow.plan.slice(0, flow.step).reduce((s, p) => s + p.duration, 0)
+    const totalSecs = flow.plan.reduce((s, p) => s + p.duration, 0)
+    // A running flow needs the silent keep-alive (see resumeExerciseTimer) — a paused
+    // one gets it on Continue, so Spotify isn't ducked just for opening the app.
+    if (!flow.paused && RestTimer) await RestTimer.setWorkoutActive({ active: true }).catch(() => {})
+    const remainMs = flow.paused
+      ? (flow.pausedRemainMs ?? Math.max(0, flow.phaseEndAbs - Date.now()))
+      : flow.phaseEndAbs - Date.now()
+    planStartRef.current = Date.now() + remainMs - (elapsedBefore + stepDuration) * 1000
+    timerPlanRef.current = flow.plan
+    timerStepRef.current = flow.step
+    const args = { exId: flow.exId, currentSet: flow.currentSet, setsTotal: flow.setsTotal, kg: flow.kg, reps: flow.reps, wId: flow.wId }
+    timerArgsRef.current = args
+    setTimerExId(flow.exId)
+    setTimerSetsTotal(flow.setsTotal)
+    setTimerSet(flow.currentSet)
+    const label = `Set ${flow.currentSet}/${flow.setsTotal} • ${flow.reps} reps\n${exName}${flow.kg ? `\n${formatWeight(flow.kg, weightUnit)}` : ''}`
+    const endTime = planStartRef.current + totalSecs * 1000
+
+    if (flow.paused) {
+      timerEndRef.current = Date.now() + remainMs
+      pausedRemainMsRef.current = remainMs
+      pausedPlanRef.current = { plan: flow.plan, step: flow.step, ...args }
+      const phaseSecs = Math.ceil(remainMs / 1000)
+      if (flow.plan[flow.step].phase === 'countdown') {
+        setCountdownOverlay(Math.max(1, phaseSecs))
+      } else {
+        setTimerPhase(flow.plan[flow.step].phase)
+        setTimerSecs(phaseSecs)
+        setTimerTotalSecs(stepDuration)
+      }
+      setPausedSync(true)
+      if (RestTimer) RestTimer.start({ seconds: Math.round(totalSecs), label, endTime, paused: true, pausedSecondsRemaining: (endTime - Date.now()) / 1000 }).catch(() => {})
       return
     }
 
-    const endTime = Date.now() + remain * 1000
-    timerEndRef.current = endTime
-    setTimerSecs(remain)
-    // Keep original timerTotalSecs for progress bar — don't reset it
-
-    // Restart Live Activity with remaining time
-    const remainingTotal = plan.slice(step).reduce((sum, p) => sum + p.duration, 0) - (plan[step].duration - remain)
-    const resumeName = ctx.exId ? (currentExercises.find(e => e.id === ctx.exId)?.name ?? 'PULLPUSH') : 'PULLPUSH'
-    const resumeReps = ctx.reps ?? 0
-    const resumeKg = ctx.kg
-    const resumeLabelFull = resumeReps > 0
-      ? `Set ${ctx.currentSet}/${ctx.setsTotal} • ${resumeReps} reps\n${resumeName}${resumeKg ? `\n${formatWeight(resumeKg, weightUnit)}` : ''}`
-      : resumeName
-    if (RestTimer) RestTimer.resume({ seconds: Math.max(1, Math.round(remainingTotal)), endTime: Date.now() + remainingTotal * 1000 }).catch(() => {})
-    scheduleRemainingNativeSounds(plan, step, remain)
-
-    timerRef.current = setInterval(() => {
-      const r = Math.ceil((timerEndRef.current - Date.now()) / 1000)
-      if (r <= 0) {
-        if (timerRef.current) clearInterval(timerRef.current)
-        timerRef.current = null
-        if (phase === 'work') {
-          setCompletedSets(prev => ({ ...prev, [exId]: currentSet }))
-          if (wId) {
-            supabase.from(DB.WORKOUT_SETS).insert({
-              workout_id: wId, exercise_id: exId, set_number: currentSet, kg, reps,
-            }).then(() => {})
-          }
-        }
-        runTimerStep(plan, step + 1, exId, currentSet, setsTotal, kg, reps, wId)
-      } else {
-        setTimerSecs(r)
-      }
-    }, 250)
+    if (RestTimer) RestTimer.start({ seconds: Math.round(totalSecs), label, endTime }).catch(() => {})
+    scheduleNativeSounds(flow.plan)
+    runTimerStep(flow.plan, flow.step, flow.exId, flow.currentSet, flow.setsTotal, flow.kg, flow.reps, flow.wId)
   }
 
   function stopExerciseTimer(): void {
@@ -1472,7 +1526,7 @@ export default function Traning(): React.JSX.Element {
     setCountdownOverlay(null)
     setTimerPhase(null)
     setTimerExId(null)
-    setPaused(false)
+    setPausedSync(false)
     pausedPlanRef.current = null
     // Write discarded=true before removing — if removeItem doesn't persist to disk
     // before the process is killed, the restoration logic will see the flag and skip.
@@ -1542,8 +1596,7 @@ export default function Traning(): React.JSX.Element {
         await supabase.from(DB.WORKOUTS).delete().eq('id', workoutId)
       }
     }
-    setWorkoutId(null)
-    setWorkoutSessionId(null)
+    setWorkout(null, null)
     setCompletedSets({})
     setShowEndDialog(false)
   }
@@ -1566,8 +1619,7 @@ export default function Traning(): React.JSX.Element {
       const totalSetsRemaining = Object.values(next).reduce((sum, n) => sum + n, 0)
       if (totalSetsRemaining === 0) {
         await supabase.from(DB.WORKOUTS).delete().eq('id', workoutId)
-        setWorkoutId(null)
-        setWorkoutSessionId(null)
+        setWorkout(null, null)
       }
     }
   }
@@ -1646,6 +1698,23 @@ export default function Traning(): React.JSX.Element {
     logsRef.current = logs
   }, [logs])
 
+  // Headphones in or out: the native sounds were scheduled with the old output latency
+  // subtracted, so they would now play early or late against the visual countdown.
+  // Re-scheduling from the plan anchor recomputes the lead time with the new route.
+  useEffect(() => {
+    if (!RestTimer) return
+    let handle: { remove: () => Promise<void> } | null = null
+    let cancelled = false
+    void RestTimer.addListener('routeChanged', () => {
+      if (pausedRef.current || timerEndRef.current === 0) return
+      if (timerPlanRef.current.length > 0) scheduleNativeSounds(timerPlanRef.current)
+    }).then(h => {
+      if (cancelled) void h.remove()
+      else handle = h
+    })
+    return () => { cancelled = true; void handle?.remove() }
+  }, [])
+
   async function loadAll(): Promise<void> {
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) return
@@ -1715,6 +1784,12 @@ export default function Traning(): React.JSX.Element {
       }
     }
 
+    let restoredFlow = false
+    const exNameOf = (id: string): string => {
+      const row = (exData as Array<{ id: string; name: string; exercise_catalog?: { name: string } | null }> | null)?.find(e => e.id === id)
+      return row?.exercise_catalog?.name ?? row?.name ?? ''
+    }
+
     // Resume unfinished workout if exists
     try {
       const { data: openWorkouts, error: wErr } = await supabase.from(DB.WORKOUTS)
@@ -1722,20 +1797,92 @@ export default function Traning(): React.JSX.Element {
         .eq('user_id', user.id)
         .is('completed_at', null)
         .order('started_at', { ascending: false })
-        .limit(1)
-      if (wErr) console.error('open workouts query failed', wErr)
+      if (wErr) {
+        console.error('open workouts query failed', wErr)
+        // Block new workout creation until we can confirm there's nothing in-progress.
+        // Without this guard, the user pressing play would create a new workout and
+        // the targeted-delete logic in startExerciseTimer would have nothing to clean up,
+        // but on the NEXT restart the DB would have two open workouts and we'd only restore the newer empty one.
+        setRestoreQueryFailed(true)
+      }
 
       if (openWorkouts && openWorkouts.length > 0) {
-        const openWorkout = openWorkouts[0] as { id: string; session_id: string | null; started_at: string | null }
-        const { data: sets, error: sErr } = await supabase.from(DB.WORKOUT_SETS)
-          .select('exercise_id, set_number')
-          .eq('workout_id', openWorkout.id)
-        if (sErr) {
+        type OpenWorkout = { id: string; session_id: string | null; started_at: string | null }
+        type SetRow = { workout_id: string; exercise_id: string | number; set_number: number; kg: number | null; reps: number | null }
+        const allOpen = openWorkouts as OpenWorkout[]
+        // The newest row is the one ACTIVE_FLOW.wId points at, so it stays the active workout
+        const openWorkout = allOpen[0]
+        const { data: allSets, error: sErr } = await supabase.from(DB.WORKOUT_SETS)
+          .select('workout_id, exercise_id, set_number, kg, reps')
+          .in('workout_id', allOpen.map(w => w.id))
+
+        // Older builds inserted a new workouts row per autoplayed set (stale workoutId in the
+        // autoplay closure), so one workout could be spread over many open rows and a restart
+        // showed only the newest one ("1/18"). Fold rows from the same session started within
+        // 24 h into the kept workout; close the rest as history so they never resurface as
+        // phantom progress. Everything here is upsert/delete by id, so a second pass is a no-op.
+        let sets: SetRow[] | null = null
+        if (!sErr && allSets) {
+          const rows = allSets as SetRow[]
+          const keptStart = openWorkout.started_at ? Date.parse(openWorkout.started_at) : NaN
+          const mergeable: OpenWorkout[] = []
+          const stale: OpenWorkout[] = []
+          for (const o of allOpen.slice(1)) {
+            const oStart = o.started_at ? Date.parse(o.started_at) : NaN
+            const sameSession = o.session_id != null && o.session_id === openWorkout.session_id
+            const near = Number.isFinite(keptStart) && Number.isFinite(oStart)
+              && Math.abs(keptStart - oStart) <= 24 * 60 * 60 * 1000
+            if (sameSession && near) mergeable.push(o)
+            else stale.push(o)
+          }
+          const mergeIds = new Set(mergeable.map(o => o.id))
+          // One row per (exercise, set): a batch with duplicate conflict keys is rejected by
+          // Postgres. mergeable is newest-first, so the most recent orphan wins.
+          const seenKeys = new Set<string>()
+          const mergedRows: SetRow[] = []
+          for (const o of mergeable) {
+            for (const r of rows) {
+              if (r.workout_id !== o.id) continue
+              const key = `${r.exercise_id}:${r.set_number}`
+              if (seenKeys.has(key)) continue
+              seenKeys.add(key)
+              mergedRows.push(r)
+            }
+          }
+          let mergeOk = true
+          if (mergedRows.length > 0) {
+            // Upsert first, delete after: an interrupted merge must never lose a set
+            const { error: upErr } = await supabase.from(DB.WORKOUT_SETS).upsert(
+              mergedRows.map(r => ({ workout_id: openWorkout.id, exercise_id: r.exercise_id, set_number: r.set_number, kg: r.kg, reps: r.reps })),
+              { onConflict: 'workout_id,exercise_id,set_number' },
+            )
+            if (upErr) {
+              console.error('open workout merge: upsert failed, keeping orphan rows', upErr)
+              mergeOk = false
+            }
+          }
+          if (mergeOk && mergeable.length > 0) {
+            const ids = mergeable.map(o => o.id)
+            // FK cascade is not guaranteed — remove the moved sets explicitly before the rows
+            const { error: dsErr } = await supabase.from(DB.WORKOUT_SETS).delete().in('workout_id', ids)
+            if (dsErr) console.error('open workout merge: set cleanup failed', dsErr)
+            else await supabase.from(DB.WORKOUTS).delete().in('id', ids)
+          }
+          for (const o of stale) {
+            if (rows.some(r => r.workout_id === o.id)) {
+              await supabase.from(DB.WORKOUTS).update({ completed_at: o.started_at ?? new Date().toISOString() }).eq('id', o.id)
+            } else {
+              await supabase.from(DB.WORKOUTS).delete().eq('id', o.id)
+            }
+          }
+          sets = rows.filter(r => r.workout_id === openWorkout.id || (mergeOk && mergeIds.has(r.workout_id)))
+        }
+
+        if (sErr || !sets) {
           console.error('workout_sets query failed — keeping workout, skipping restore', sErr)
-          setWorkoutId(openWorkout.id)
-          setWorkoutSessionId(openWorkout.session_id)
+          setWorkout(openWorkout.id, openWorkout.session_id)
           if (openWorkout.session_id) setActiveTab(openWorkout.session_id)
-        } else if (sets && sets.length > 0) {
+        } else if (sets.length > 0) {
           // Has actual sets — restore workout state
           const restored: Record<string, number> = {}
           for (const s of sets as Array<{ exercise_id: string | number; set_number: number }>) {
@@ -1743,24 +1890,19 @@ export default function Traning(): React.JSX.Element {
             restored[key] = Math.max(restored[key] ?? 0, s.set_number)
           }
           setCompletedSets(restored)
-          setWorkoutId(openWorkout.id)
-          setWorkoutSessionId(openWorkout.session_id)
+          setWorkout(openWorkout.id, openWorkout.session_id)
           if (openWorkout.session_id) setActiveTab(openWorkout.session_id)
 
           // Restore active flow state if app was restarted mid-flow
           const rawFlow = localStorage.getItem(STORAGE.ACTIVE_FLOW)
           if (rawFlow) {
             try {
-              const flow = JSON.parse(rawFlow) as {
-                wId: string; exId: string; currentSet: number; setsTotal: number
-                kg: number | null; reps: number; phase: string; phaseEndAbs: number
-                step: number; plan: { phase: TimerPhase; duration: number }[]
-                discarded?: boolean
-              }
+              const flow = JSON.parse(rawFlow) as PersistedFlow
               if (flow.discarded) {
                 localStorage.removeItem(STORAGE.ACTIVE_FLOW)
               } else {
-              const stale = Math.abs(Date.now() - flow.phaseEndAbs) > 30 * 60 * 1000
+              // A paused set has no natural end — give it 12 h before it is considered abandoned
+              const stale = Math.abs(Date.now() - flow.phaseEndAbs) > (flow.paused ? 12 * 60 : 30) * 60 * 1000
               if (!stale && flow.wId === openWorkout.id) {
                 // Retroactive upsert only for rest phase (set already done but crash skipped Fix 1)
                 if (flow.phase === 'rest') {
@@ -1775,28 +1917,12 @@ export default function Traning(): React.JSX.Element {
                   }
                 }
 
-                const remainingMs = flow.phaseEndAbs - Date.now()
-                if (remainingMs > 0) {
-                  // Timer still running — reconstruct planStartRef and resume (any phase)
-                  const stepDuration = flow.plan[flow.step]?.duration ?? 0
-                  const elapsedBefore = flow.plan.slice(0, flow.step).reduce((s: number, p: { duration: number }) => s + p.duration, 0)
-                  planStartRef.current = flow.phaseEndAbs - (elapsedBefore + stepDuration) * 1000
-                  timerPlanRef.current = flow.plan
-                  timerArgsRef.current = { exId: flow.exId, currentSet: flow.currentSet, setsTotal: flow.setsTotal, kg: flow.kg, reps: flow.reps, wId: flow.wId }
-                  setTimerExId(flow.exId)
-                  setTimerSetsTotal(flow.setsTotal)
-                  setTimerSet(flow.currentSet)
-                  runTimerStep(flow.plan, flow.step, flow.exId, flow.currentSet, flow.setsTotal, flow.kg, flow.reps, flow.wId)
-                  // Restart Live Activity + reschedule native sounds (killed on cold restart)
-                  if (RestTimer) {
-                    const futureStepsSecs = flow.plan.slice(flow.step + 1).reduce((s: number, p: { duration: number }) => s + p.duration, 0)
-                    const totalRemainingS = remainingMs / 1000 + futureStepsSecs
-                    const exRow = (exData as Array<{ id: string; name: string; exercise_catalog?: { name: string } | null }>)?.find(e => e.id === flow.exId)
-                    const exName = exRow?.exercise_catalog?.name ?? exRow?.name ?? ''
-                    const label = `Set ${flow.currentSet}/${flow.setsTotal} • ${flow.reps} reps\n${exName}`
-                    RestTimer.start({ seconds: Math.max(1, Math.round(totalRemainingS)), label, endTime: Date.now() + totalRemainingS * 1000 }).catch(() => {})
-                  }
-                  scheduleRemainingNativeSounds(flow.plan, flow.step, remainingMs / 1000)
+                // Restore while paused, or while any phase of the plan is still ahead of us
+                // (runTimerStep fast-forwards through phases that expired meanwhile)
+                const planEndAbs = flow.phaseEndAbs + flow.plan.slice(flow.step + 1).reduce((s: number, p: { duration: number }) => s + p.duration, 0) * 1000
+                if (flow.paused || planEndAbs > Date.now()) {
+                  restoredFlow = true
+                  await restoreFlow(flow, exNameOf(flow.exId))
                 } else {
                   localStorage.removeItem(STORAGE.ACTIVE_FLOW)
                 }
@@ -1814,39 +1940,23 @@ export default function Traning(): React.JSX.Element {
           let keptForFlow = false
           if (rawFlow) {
             try {
-              const flow = JSON.parse(rawFlow) as { wId: string; exId: string; currentSet: number; setsTotal: number; kg: number | null; reps: number; phase: string; phaseEndAbs: number; step: number; plan: { phase: TimerPhase; duration: number }[]; discarded?: boolean }
+              const flow = JSON.parse(rawFlow) as PersistedFlow
               if (flow.discarded) {
                 localStorage.removeItem(STORAGE.ACTIVE_FLOW)
               } else {
-              const stale = Math.abs(Date.now() - flow.phaseEndAbs) > 30 * 60 * 1000
+              // A paused set has no natural end — give it 12 h before it is considered abandoned
+              const stale = Math.abs(Date.now() - flow.phaseEndAbs) > (flow.paused ? 12 * 60 : 30) * 60 * 1000
               if (!stale && flow.wId === openWorkout.id) {
                 // Workout was mid-flow (countdown/work) — keep the row and restore context
-                setWorkoutId(openWorkout.id)
-                setWorkoutSessionId(openWorkout.session_id)
+                setWorkout(openWorkout.id, openWorkout.session_id)
                 if (openWorkout.session_id) setActiveTab(openWorkout.session_id)
 
-                const remainingMs = flow.phaseEndAbs - Date.now()
-                if (remainingMs > 0) {
-                  // Timer still running — reconstruct planStartRef and resume (any phase)
-                  const stepDuration = flow.plan[flow.step]?.duration ?? 0
-                  const elapsedBefore = flow.plan.slice(0, flow.step).reduce((s: number, p: { duration: number }) => s + p.duration, 0)
-                  planStartRef.current = flow.phaseEndAbs - (elapsedBefore + stepDuration) * 1000
-                  timerPlanRef.current = flow.plan
-                  timerArgsRef.current = { exId: flow.exId, currentSet: flow.currentSet, setsTotal: flow.setsTotal, kg: flow.kg, reps: flow.reps, wId: flow.wId }
-                  setTimerExId(flow.exId)
-                  setTimerSetsTotal(flow.setsTotal)
-                  setTimerSet(flow.currentSet)
-                  runTimerStep(flow.plan, flow.step, flow.exId, flow.currentSet, flow.setsTotal, flow.kg, flow.reps, flow.wId)
-                  // Restart Live Activity + reschedule native sounds (killed on cold restart)
-                  if (RestTimer) {
-                    const futureStepsSecs = flow.plan.slice(flow.step + 1).reduce((s: number, p: { duration: number }) => s + p.duration, 0)
-                    const totalRemainingS = remainingMs / 1000 + futureStepsSecs
-                    const exRow = (exData as Array<{ id: string; name: string; exercise_catalog?: { name: string } | null }>)?.find(e => e.id === flow.exId)
-                    const exName = exRow?.exercise_catalog?.name ?? exRow?.name ?? ''
-                    const label = `Set ${flow.currentSet}/${flow.setsTotal} • ${flow.reps} reps\n${exName}`
-                    RestTimer.start({ seconds: Math.max(1, Math.round(totalRemainingS)), label, endTime: Date.now() + totalRemainingS * 1000 }).catch(() => {})
-                  }
-                  scheduleRemainingNativeSounds(flow.plan, flow.step, remainingMs / 1000)
+                // Restore while paused, or while any phase of the plan is still ahead of us
+                // (runTimerStep fast-forwards through phases that expired meanwhile)
+                const planEndAbs = flow.phaseEndAbs + flow.plan.slice(flow.step + 1).reduce((s: number, p: { duration: number }) => s + p.duration, 0) * 1000
+                if (flow.paused || planEndAbs > Date.now()) {
+                  restoredFlow = true
+                  await restoreFlow(flow, exNameOf(flow.exId))
                 } else {
                   // Expired — workout stays open for next set, clear stale state
                   localStorage.removeItem(STORAGE.ACTIVE_FLOW)
@@ -1861,8 +1971,15 @@ export default function Traning(): React.JSX.Element {
             localStorage.removeItem(STORAGE.ACTIVE_FLOW)
           }
         }
+      } else if (!wErr) {
+        // No open workout at all (finished/deleted elsewhere): a leftover flow has nothing
+        // to attach to — drop it so the finally block also ends its Live Activity
+        localStorage.removeItem(STORAGE.ACTIVE_FLOW)
       }
     } finally {
+      // A paused Live Activity survives app launch (see AppDelegate). If no flow was restored
+      // and none is left to restore later, nothing owns it any more — end it.
+      if (!restoredFlow && !localStorage.getItem(STORAGE.ACTIVE_FLOW)) RestTimer?.stop().catch(() => {})
       setRestoreComplete(true)
       setExercisesLoading(false)
     }
@@ -2083,8 +2200,7 @@ export default function Traning(): React.JSX.Element {
       if (error) console.error('workout auto-complete failed', error)
     })()
     setShowCompleteModal(`${sessionName}|${nextDayName}`)
-    setWorkoutId(null)
-    setWorkoutSessionId(null)
+    setWorkout(null, null)
     setCompletedSets({})
   }, [restoreComplete, currentExercises.length, allSessionDone, workoutId, timerPhase])
 
@@ -2135,7 +2251,7 @@ export default function Traning(): React.JSX.Element {
           title: t('Still training?'),
           body: t('You have an unfinished workout'),
           schedule: { at: new Date(deadline - 300) },
-          sound: 'default',
+          // No sound — a notification sound would duck the user's music (see id 2)
         }],
       }).catch(() => {})
     }, 300)
@@ -2176,7 +2292,7 @@ export default function Traning(): React.JSX.Element {
   // the app between sets, ensuring scheduled sounds and notifications work
   useEffect(() => {
     if (!RestTimer) return
-    RestTimer.setWorkoutActive({ active: !!workoutId }).catch(() => {})
+    if (!workoutId) RestTimer.setWorkoutActive({ active: false }).catch(() => {})
   }, [workoutId])
 
   // Find active exercise name/details for overlay
@@ -2535,7 +2651,7 @@ export default function Traning(): React.JSX.Element {
           </div>
           <div className={styles.overlayActions}>
             <div className={styles.flowActionRow}>
-              <button className={styles.flowActionBtn} onClick={pauseCountdown}>
+              <button className={styles.flowActionBtn} onClick={pauseExerciseTimer}>
                 <CirclePauseIcon size={18} />
                 <span>{t('Pause')}</span>
               </button>

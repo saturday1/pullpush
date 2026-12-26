@@ -8,10 +8,12 @@ import SwiftUI
 struct RestTimerLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: RestTimerAttributes.self) { context in
-            let startTime = context.state.endTime.addingTimeInterval(-Double(context.attributes.totalSeconds))
-            let isExpired = context.state.endTime < Date()
+            let startTime = context.state.endTime.addingTimeInterval(-Double(context.state.totalSeconds))
             let isPaused = context.state.isPaused
-            let pausedSecs = Int(context.state.pausedSecondsRemaining)
+            // While paused endTime is stale — never show "done" for a frozen timer
+            let isExpired = !isPaused && context.state.endTime < Date()
+            // ceil matches both the app (Math.ceil) and the running timer text
+            let pausedSecs = Int(ceil(context.state.pausedSecondsRemaining))
             let pausedFormatted = String(format: "%d:%02d", pausedSecs / 60, pausedSecs % 60)
 
             // Lock screen banner
@@ -28,7 +30,7 @@ struct RestTimerLiveActivity: Widget {
                                 .font(.system(size: 24, weight: .bold, design: .rounded))
                                 .foregroundColor(.green)
                         } else {
-                            Text(context.attributes.label.uppercased())
+                            Text(context.state.label.uppercased())
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundColor(.primary.opacity(0.85))
                                 .lineLimit(3)
@@ -59,8 +61,8 @@ struct RestTimerLiveActivity: Widget {
 
                 if !isExpired {
                     if isPaused {
-                        let fraction = context.attributes.totalSeconds > 0
-                            ? context.state.pausedSecondsRemaining / Double(context.attributes.totalSeconds)
+                        let fraction = context.state.totalSeconds > 0
+                            ? context.state.pausedSecondsRemaining / Double(context.state.totalSeconds)
                             : 0
                         ProgressView(value: fraction)
                             .progressViewStyle(.linear)
@@ -85,8 +87,8 @@ struct RestTimerLiveActivity: Widget {
 
         } dynamicIsland: { context in
             let isPaused = context.state.isPaused
-            let isExpired = context.state.endTime < Date()
-            let pausedSecs = Int(context.state.pausedSecondsRemaining)
+            let isExpired = !isPaused && context.state.endTime < Date()
+            let pausedSecs = Int(ceil(context.state.pausedSecondsRemaining))
             let pausedFormatted = String(format: "%d:%02d", pausedSecs / 60, pausedSecs % 60)
             // Guard against inverted range crash when timer has expired
             let safeEnd = isExpired ? Date() : context.state.endTime
@@ -135,11 +137,14 @@ struct RestTimerLiveActivity: Widget {
                         .font(.caption2)
                         .foregroundColor(.primary.opacity(0.5))
                 } else {
+                    // Trailing-aligned so the digits hug the far edge instead of the sensor
+                    // cutout, which otherwise swallows the first digit on iOS 27.
                     Text(timerInterval: Date()...safeEnd, countsDown: true)
                         .font(.caption2)
                         .fontWeight(.bold)
                         .monospacedDigit()
-                        .frame(width: 36)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 38, alignment: .trailing)
                 }
             } minimal: {
                 Image("PullPushLogo")

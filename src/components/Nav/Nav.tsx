@@ -70,12 +70,13 @@ export default function Nav(): React.ReactElement {
         }
 
         const update = (latest: number, dark: boolean) => {
-            if (dark) {
-                applyStyle(Style.Dark) // vita ikoner alltid i dark mode
-                return
+            if (latest > THRESHOLD + HYSTERESIS) {
+                // Gradient-headern syns — sätt fast stil mot gradientens bakgrund
+                applyStyle(dark ? Style.Dark : Style.Light)
+            } else if (latest < THRESHOLD - HYSTERESIS) {
+                // Headern är borta — låt iOS välja adaptivt (dark mode → vita, light → mörka)
+                applyStyle(Style.Default)
             }
-            if (latest < THRESHOLD - HYSTERESIS) applyStyle(Style.Dark)   // vita ikoner (nav borta)
-            else if (latest > THRESHOLD + HYSTERESIS) applyStyle(Style.Light) // mörka ikoner (nav synlig)
         }
 
         const onThemeChange = (e: MediaQueryListEvent) => {

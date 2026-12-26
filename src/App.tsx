@@ -19,6 +19,7 @@ import Vecka from './components/sections/Vecka/Vecka'
 import Vikt from './components/sections/Vikt/Vikt'
 import Stats from './components/sections/Stats/Stats'
 import Coach from './components/sections/Coach/Coach'
+import { startAppUpdates } from './utils/appUpdate'
 import styles from './App.module.scss'
 
 function SplashOverlay(): React.ReactElement | null {
@@ -64,6 +65,8 @@ export default function App(): React.ReactElement | null {
     })
     return () => subscription.unsubscribe()
   }, [])
+
+  useEffect(() => startAppUpdates(), [])
 
   // Public routes — accessible without login
   const hash = window.location.hash

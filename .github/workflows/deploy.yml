@@ -21,6 +21,7 @@ jobs:
       - run: npm run build
         env:
           VITE_USDA_API_KEY: ${{ secrets.VITE_USDA_API_KEY }}
+      - run: node scripts/pack-app-update.mjs
       - uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}

@@ -3,7 +3,6 @@ import { STORAGE } from '../constants/storage'
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import goSound from '../sounds/ElevenLabs_2026-04-15T10_49_37_Saga_gen_sp100_s50_sb75_v3.mp3'
 import restStartSound from '../sounds/rest.mp3'
-import restEndSound from '../sounds/rest is over.mp3'
 import beepSound from '../sounds/beep.mp3'
 import oneSound from '../sounds/one.mp3'
 import twoSound from '../sounds/two.mp3'
@@ -76,6 +75,9 @@ export function useFlowSounds(): {
 
   function tone(freq: number, duration: number, type: OscillatorType = 'sine', gain = 0.3, fadeOut = true): void {
     if (!isEnabled()) return
+    // Native plays every sound through RestTimer. A WKWebView AudioContext would open a
+    // second, non-mixing audio session and dip whatever the user is listening to.
+    if (IS_NATIVE) return
     try {
       const ctx = getCtx()
       const osc = ctx.createOscillator()
@@ -94,7 +96,6 @@ export function useFlowSounds(): {
   // Preload audio files
   const goAudioRef = useRef<HTMLAudioElement | null>(null)
   const restStartAudioRef = useRef<HTMLAudioElement | null>(null)
-  const restEndAudioRef = useRef<HTMLAudioElement | null>(null)
   const beepAudioRef = useRef<HTMLAudioElement | null>(null)
   const numberAudioRefs = useRef<Record<number, HTMLAudioElement | null>>({})
 
@@ -107,17 +108,17 @@ export function useFlowSounds(): {
     } catch {}
   }
 
+  function playBeep(): void {
+    if (RestTimer) { RestTimer.playSound({ name: 'tick' }).catch(() => {}); return }
+    playFile(beepAudioRef, beepSound)
+  }
+
   // Countdown tick: voice (speak number) or beep — user-configurable
   const playCountdownTick = useCallback((seconds: number) => {
     if (!isEnabled()) return
     // Only play audible countdown within the user-selected range (3 or 5 seconds)
     if (seconds > getCountdownLength()) return
-    const style = getCountdownStyle()
-    if (style === 'beep') {
-      if (RestTimer) { RestTimer.playSound({ name: 'tick' }).catch(() => {}); return }
-      playFile(beepAudioRef, beepSound)
-      return
-    }
+    if (getCountdownStyle() === 'beep') { playBeep(); return }
     // voice
     const word = NUMBER_WORDS[seconds]
     const src = NUMBER_SOUNDS[seconds]
@@ -129,9 +130,10 @@ export function useFlowSounds(): {
     el.play().catch(() => {})
   }, [])
 
-  // GO! sound: native on iOS (ducks Spotify), HTMLAudio on web
+  // GO! sound: native on iOS (mixes with other audio), HTMLAudio on web
   const playGo = useCallback(() => {
     if (!isEnabled()) return
+    if (getCountdownStyle() === 'beep') { playBeep(); return }
     if (RestTimer) { RestTimer.playSound({ name: 'go' }).catch(() => {}); return }
     playFile(goAudioRef, goSound)
   }, [])
@@ -139,6 +141,7 @@ export function useFlowSounds(): {
   // Rest start: voice file (native on iOS, HTMLAudio on web)
   const playRestStart = useCallback(() => {
     if (!isEnabled()) return
+    if (getCountdownStyle() === 'beep') { playBeep(); return }
     if (RestTimer) { RestTimer.playSound({ name: 'rest' }).catch(() => {}); return }
     playFile(restStartAudioRef, restStartSound)
   }, [])
@@ -149,15 +152,15 @@ export function useFlowSounds(): {
     setTimeout(() => tone(260, 0.08, 'square', 0.15), 120)
   }, [])
 
-  // Rest is over / set complete: voice file (native on iOS, HTMLAudio on web)
+  // A pause is over (rest or side pause): always a beep, in voice mode too
   const playSetComplete = useCallback(() => {
     if (!isEnabled()) return
-    if (RestTimer) { RestTimer.playSound({ name: 'rest_end' }).catch(() => {}); return }
-    playFile(restEndAudioRef, restEndSound)
+    playBeep()
   }, [])
 
-  // Call during user gesture to unlock AudioContext
+  // Call during user gesture to unlock AudioContext (web only — see tone())
   const warmUp = useCallback(() => {
+    if (IS_NATIVE) return
     const ctx = getCtx()
     const buf = ctx.createBuffer(1, 1, 22050)
     const src = ctx.createBufferSource()
